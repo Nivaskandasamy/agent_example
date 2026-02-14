@@ -25,6 +25,11 @@ def avg_savings_sql():
     """
 
 
+def average_savings_sql():
+    """Backward-compatible alias used by diagnostics.executor."""
+    return avg_savings_sql()
+
+
 def hit_rate_sql():
     return """
         SELECT year_month,

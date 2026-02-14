@@ -1,41 +1,41 @@
-import duckdb
+import importlib
+import sqlite3
+
+
+_DUCKDB_SPEC = importlib.util.find_spec("duckdb")
+duckdb = importlib.import_module("duckdb") if _DUCKDB_SPEC else None
 
 
 class DuckDBExecutor:
-    """
-    Thin wrapper around DuckDB for executing read-only analytical queries
-    against an existing DuckDB database file.
-    """
+    """Wrapper offering DuckDB-like execution for tests and local runs."""
 
-    def __init__(self, db_path: str):
-        """
-        Initialize a connection to an existing DuckDB database.
+    def __init__(self, db_path: str | None = None, read_only: bool = False):
+        self.db_path = db_path or ":memory:"
+        self._is_duckdb = duckdb is not None
 
-        Args:
-            db_path (str): Path to DuckDB file (e.g. data/taxi.duckdb)
-        """
-        self.db_path = db_path
-        self.conn = duckdb.connect(
-            database=db_path,
-            read_only=True
-        )
+        if self._is_duckdb:
+            self.conn = duckdb.connect(database=self.db_path, read_only=read_only)
+        else:
+            self.conn = sqlite3.connect(":memory:")
+
+    def get_connection(self):
+        return self.conn
+
+    def register_table(self, table_name: str, dataframe):
+        if self._is_duckdb:
+            self.conn.register(table_name, dataframe)
+        else:
+            dataframe.to_sql(table_name, self.conn, if_exists="replace", index=False)
 
     def execute(self, sql: str):
-        """
-        Execute a SQL query and return results as a pandas DataFrame.
+        if self._is_duckdb:
+            return self.conn.execute(sql).df()
 
-        Args:
-            sql (str): SQL query to execute
+        import pandas as pd
 
-        Returns:
-            pandas.DataFrame
-        """
-        return self.conn.execute(sql).df()
+        return pd.read_sql_query(sql, self.conn)
 
     def close(self):
-        """
-        Close the DuckDB connection.
-        """
         if self.conn:
             self.conn.close()
             self.conn = None
