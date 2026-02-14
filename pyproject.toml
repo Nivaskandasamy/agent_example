@@ -1,7 +1,11 @@
 [project]
 name = "sample-agent"
 version = "0.1.0"
-description = "Add your description here"
+description = "Diagnostic agent for descriptive and root-cause analysis workflows"
 readme = "README.md"
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+  "duckdb>=1.0.0",
+  "openai>=1.30.0",
+  "pandas>=2.2.0",
+]
