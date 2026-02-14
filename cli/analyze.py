@@ -1,6 +1,8 @@
 import argparse
 
 from runners.analyze_question import analyze_question
+from utils.reasoning_renderer import render_reasoning_trace
+
 
 
 def main():
@@ -54,6 +56,12 @@ def main():
     print("====================")
     for k in result["diagnostics"].keys():
         print("-", k)
+
+    print("\n====================")
+    print("SYSTEM REASONING")
+    print("====================")
+    print(render_reasoning_trace(result["reasoning_trace"]))
+
 
 
 if __name__ == "__main__":

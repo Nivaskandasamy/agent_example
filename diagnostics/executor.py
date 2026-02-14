@@ -1,158 +1,169 @@
-from tools.sql_builder import build_sql
+from config.diagnostic_config import (
+    PRIMARY_EXPANSION_THRESHOLD,
+    CONTRIBUTION_THRESHOLD
+)
+
+from tools.rolling_baseline import compare_to_rolling_baseline
+from tools.healthcare_metrics import (
+    savings_sql,
+    audit_volume_sql,
+    average_savings_sql,
+    hit_rate_sql
+)
 
 
 class DiagnosticExecutor:
-    """
-    Executes diagnostic analysis steps defined in planner output.
-    """
 
-    def __init__(self, schema: dict, sql_executor):
-        """
-        Args:
-            schema: Semantic schema (e.g. TAXI_SEMANTIC_SCHEMA)
-            sql_executor: Instance of DuckDBExecutor (or compatible)
-        """
+    def __init__(self, schema, sql_executor):
         self.schema = schema
-        self.sql_executor = sql_executor
+        self.executor = sql_executor
+        self.con = self.executor.get_connection()
 
-    # ---------------------------------------------------------
-    # Public entry point
-    # ---------------------------------------------------------
+    # ---------------------------------------------------
+    # Entry Point
+    # ---------------------------------------------------
+
     def run(self, plan: dict) -> dict:
-        """
-        Execute diagnostic steps defined in the plan.
 
-        Returns:
-            Dict[str, Any]: Structured diagnostic results
-        """
-        results = {}
+        metric = plan.get("metric")
 
-        metric = plan["metric"]
-        time_range = plan["time_range"]
-        group_by = plan.get("group_by", [])
-        filters = plan.get("filters", [])
+        if metric == "savings":
+            return self._run_savings_tree()
 
-        for step in plan.get("analysis_steps", []):
-            if step == "compare_previous_period":
-                results["period_comparison"] = self._compare_previous_period(
-                    metric, time_range, group_by, filters
+        if metric in ["audit_volume", "average_savings", "hit_rate"]:
+            return self._run_secondary_tree(metric)
+
+        return {}
+
+    # ---------------------------------------------------
+    # Primary Savings Diagnostic Tree
+    # ---------------------------------------------------
+
+    def _run_savings_tree(self):
+
+        primary = compare_to_rolling_baseline(
+            self.con,
+            savings_sql()
+        )
+
+        result = {
+            "primary_metric": primary,
+            "secondary_metrics": {}
+        }
+
+        # Only expand if material deviation
+        if abs(primary.get("pct_change", 0)) >= PRIMARY_EXPANSION_THRESHOLD:
+
+            for metric in [
+                "audit_volume",
+                "average_savings",
+                "hit_rate"
+            ]:
+                result["secondary_metrics"][metric] = \
+                    self._run_secondary_tree(metric)
+
+        return result
+
+    # ---------------------------------------------------
+    # Secondary Metric Diagnostic
+    # ---------------------------------------------------
+
+    def _run_secondary_tree(self, metric_name):
+
+        metric_map = {
+            "audit_volume": audit_volume_sql,
+            "average_savings": average_savings_sql,
+            "hit_rate": hit_rate_sql
+        }
+
+        baseline = compare_to_rolling_baseline(
+            self.con,
+            metric_map[metric_name]()
+        )
+
+        result = {
+            "baseline": baseline,
+            "dimension_drilldowns": {}
+        }
+
+        # Expand only if material
+        if abs(baseline.get("pct_change", 0)) >= PRIMARY_EXPANSION_THRESHOLD:
+
+            for dimension in [
+                "selection_reason",
+                "CC_mcc_type",
+                "drg_code",
+                "mdc_code"
+            ]:
+                drill = self._compute_dimension_contribution(
+                    metric_name,
+                    dimension
                 )
 
-            elif step == "rank_top_contributors":
-                results["top_contributors"] = self._rank_top_contributors(
-                    metric, time_range, group_by, filters
-                )
+                if drill:
+                    result["dimension_drilldowns"][dimension] = drill
 
-            elif step.startswith("check_related_metric"):
-                related_metric = step.split(":")[1]
-                results[f"related_{related_metric}"] = self._check_related_metric(
-                    related_metric, time_range, group_by, filters
-                )
+        return result
 
-        return results
+    # ---------------------------------------------------
+    # Contribution Filtering Logic
+    # ---------------------------------------------------
 
-    # ---------------------------------------------------------
-    # Diagnostic primitives
-    # ---------------------------------------------------------
-    def _compare_previous_period(
-        self,
-        metric: str,
-        time_range: str,
-        group_by: list,
-        filters: list
-    ) -> dict:
-        """
-        Compare metric between current and previous period.
+    def _compute_dimension_contribution(self, metric_name, dimension):
 
-        NOTE:
-        v1 simplification:
-        - current = last_month
-        - previous = last_3_months (baseline proxy)
+        # Get latest month
+        current_month_sql = """
+            SELECT year_month
+            FROM claims
+            GROUP BY year_month
+            ORDER BY year_month DESC
+            LIMIT 1
         """
 
-        current_plan = {
-            "intent": "descriptive",
-            "metric": metric,
-            "time_range": "last_month",
-            "group_by": group_by,
-            "filters": filters,
-            "analysis_steps": []
+        current_month = self.con.execute(current_month_sql).fetchone()[0]
+
+        metric_expr_map = {
+            "audit_volume": "COUNT(claim_id)",
+            "average_savings": "AVG(savings_amount)",
+            "hit_rate": """
+                SUM(CASE WHEN finding_status = 'yes' THEN 1 ELSE 0 END) * 1.0
+                / COUNT(claim_id)
+            """
         }
 
-        previous_plan = {
-            "intent": "descriptive",
-            "metric": metric,
-            "time_range": "last_3_months",
-            "group_by": group_by,
-            "filters": filters,
-            "analysis_steps": []
-        }
+        metric_expr = metric_expr_map.get(metric_name)
 
-        current_sql = build_sql(current_plan, self.schema)
-        previous_sql = build_sql(previous_plan, self.schema)
+        if not metric_expr:
+            return None
 
-        current_df = self.sql_executor.execute(current_sql)
-        previous_df = self.sql_executor.execute(previous_sql)
-
-        return {
-            "current_period": current_df,
-            "previous_period": previous_df
-        }
-
-    def _rank_top_contributors(
-        self,
-        metric: str,
-        time_range: str,
-        group_by: list,
-        filters: list
-    ):
-        """
-        Rank contributors (dimensions) by metric value.
+        current_sql = f"""
+            SELECT {dimension} AS dim,
+                   {metric_expr} AS value
+            FROM claims
+            WHERE year_month = '{current_month}'
+            GROUP BY {dimension}
         """
 
-        if not group_by:
-            return {
-                "warning": "No group_by dimensions provided; cannot rank contributors"
-            }
+        df = self.con.execute(current_sql).fetchdf()
 
-        plan = {
-            "intent": "descriptive",
-            "metric": metric,
-            "time_range": time_range,
-            "group_by": group_by,
-            "filters": filters,
-            "analysis_steps": []
-        }
+        if df.empty:
+            return None
 
-        sql = build_sql(plan, self.schema)
-        df = self.sql_executor.execute(sql)
+        total_value = df["value"].sum()
 
-        if metric not in df.columns:
-            return {
-                "warning": f"Metric {metric} not found in result"
-            }
+        material_segments = []
 
-        return df.sort_values(by=metric, ascending=False)
+        for _, row in df.iterrows():
 
-    def _check_related_metric(
-        self,
-        related_metric: str,
-        time_range: str,
-        group_by: list,
-        filters: list
-    ):
-        """
-        Execute analysis for a related metric (e.g., avg_trip_distance).
-        """
+            contribution = (
+                row["value"] / total_value
+                if total_value != 0 else 0
+            )
 
-        plan = {
-            "intent": "descriptive",
-            "metric": related_metric,
-            "time_range": time_range,
-            "group_by": group_by,
-            "filters": filters,
-            "analysis_steps": []
-        }
+            if abs(contribution) >= CONTRIBUTION_THRESHOLD:
+                material_segments.append({
+                    "segment": row["dim"],
+                    "contribution": float(contribution)
+                })
 
-        sql = build_sql(plan, self.schema)
-        return self.sql_executor.execute(sql)
+        return material_segments if material_segments else None

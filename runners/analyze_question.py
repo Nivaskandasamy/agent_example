@@ -4,7 +4,7 @@ from diagnostics.executor import DiagnosticExecutor
 from tools.sql_executor import DuckDBExecutor
 from insights.schema import build_insight_payload
 from insights.summarizer import summarize_insights
-from schemas.taxi_semantic_schema import TAXI_SEMANTIC_SCHEMA
+from schemas.healthcare_semantic_schema import HEALTHCARE_SCHEMA
 from utils.logger import get_logger
 
 
@@ -16,10 +16,10 @@ def analyze_question(question: str, duckdb_path: str) -> dict:
     End-to-end orchestration:
     - Plan (LLM)
     - Validate
-    - Apply system heuristics
-    - Execute diagnostics
+    - Execute diagnostics (healthcare hierarchical logic)
     - Build insight payload
     - Summarize results
+    - Build reasoning trace
     """
 
     # ----------------------------
@@ -33,7 +33,7 @@ def analyze_question(question: str, duckdb_path: str) -> dict:
     # ----------------------------
     # Step 2: Validation
     # ----------------------------
-    errors = validate_plan(plan, TAXI_SEMANTIC_SCHEMA)
+    errors = validate_plan(plan, HEALTHCARE_SCHEMA)
     if errors:
         return {
             "error": "INVALID_PLAN",
@@ -41,37 +41,15 @@ def analyze_question(question: str, duckdb_path: str) -> dict:
             "plan": plan
         }
 
-    # -------------------------------------------------
-    # Step 2.5: System heuristic (diagnostic fallback)
-    # -------------------------------------------------
-    if plan.get("intent") == "diagnostic" and not plan.get("group_by"):
-        logger.info("Applying default diagnostic group_by: vendor")
-        plan["group_by"] = ["vendor"]
-
-
-    # -------------------------------------------------
-    # System heuristic: default diagnostic steps
-    # -------------------------------------------------
-    if plan.get("intent") == "diagnostic" and not plan.get("analysis_steps"):
-        logger.info(
-            "Applying default diagnostic analysis steps: "
-            "compare_previous_period, rank_top_contributors"
-        )
-        plan["analysis_steps"] = [
-            "compare_previous_period",
-            "rank_top_contributors"
-        ]
-
     # ----------------------------
     # Step 3: Execute
     # ----------------------------
     executor = DuckDBExecutor(db_path=duckdb_path)
 
     if plan["intent"] == "descriptive":
-        # Single descriptive query
         from tools.sql_builder import build_sql
 
-        sql = build_sql(plan, TAXI_SEMANTIC_SCHEMA)
+        sql = build_sql(plan, HEALTHCARE_SCHEMA)
         result_df = executor.execute(sql)
 
         diagnostics = {
@@ -79,25 +57,49 @@ def analyze_question(question: str, duckdb_path: str) -> dict:
         }
 
     else:
-        # Diagnostic execution
         diagnostics = DiagnosticExecutor(
-            schema=TAXI_SEMANTIC_SCHEMA,
+            schema=HEALTHCARE_SCHEMA,
             sql_executor=executor
         ).run(plan)
 
+    # ----------------------------
+    # Step 4: Build reasoning trace
+    # ----------------------------
+    reasoning_trace = {
+        "intent_detected": plan.get("intent"),
+        "metric_selected": plan.get("metric"),
+        "comparison_method": "rolling_3_month_baseline",
+        "expansion_triggered": False,
+        "secondary_metrics_evaluated": []
+    }
+
+    # Only applicable for savings diagnostic
+    if plan.get("metric") == "savings" and plan.get("intent") == "diagnostic":
+
+        primary = diagnostics.get("primary_metric", {})
+        pct_change = primary.get("pct_change", 0)
+
+        if abs(pct_change) >= 0.05:
+            reasoning_trace["expansion_triggered"] = True
+
+            secondary_metrics = diagnostics.get("secondary_metrics", {})
+            reasoning_trace["secondary_metrics_evaluated"] = list(
+                secondary_metrics.keys()
+            )
 
     # ----------------------------
-    # Step 4: Build insight payload
+    # Step 5: Build insight payload
     # ----------------------------
     payload = build_insight_payload(plan, diagnostics)
 
     # ----------------------------
-    # Step 5: Summarize insights
+    # Step 6: Summarize insights
     # ----------------------------
     summary = summarize_insights(payload)
 
     return {
         "plan": plan,
         "diagnostics": diagnostics,
-        "summary": summary
+        "summary": summary,
+        "reasoning_trace": reasoning_trace
     }
